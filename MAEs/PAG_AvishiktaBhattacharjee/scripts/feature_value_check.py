@@ -15,13 +15,18 @@ Reported per ablation:
   - 10-class accuracy
   - binary AUC on the pairs the confusion matrix says we actually lose on
 
-Run where the ROOT files are (NERSC):
+Run where the ROOT files are (NERSC), or submit jobs/feature_value_check.sh:
 
     python -m scripts.feature_value_check --data-dir /path/to/JetClass/val_5M
     python -m scripts.feature_value_check --data-dir ... --max-files 8 --max-jets 200000
+
+The table is appended to --out (default logs/feature_value_check.csv), one row
+per ablation, so runs at different jet counts and seeds accumulate in one file.
 """
 import argparse
+import csv
 import os
+from datetime import datetime
 from typing import Dict, List, Tuple
 
 import numpy as np
@@ -184,6 +189,26 @@ def evaluate(X: np.ndarray, y: np.ndarray, seed: int = 42) -> Tuple[float, Dict[
     return acc, aucs
 
 
+def write_csv(path: str, rows: List[Dict[str, object]]) -> None:
+    """Append one row per ablation, so repeated runs accumulate in one file."""
+    fields = (['timestamp', 'data_dir', 'n_jets', 'seed', 'ablation', 'accuracy', 'd_accuracy']
+              + [f"auc_{a}_{b}" for a, b in PAIRS]
+              + [f"d_auc_{a}_{b}" for a, b in PAIRS])
+
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    is_new = not os.path.exists(path) or os.path.getsize(path) == 0
+
+    with open(path, 'a', newline='') as f:
+        writer = csv.DictWriter(f, fieldnames=fields)
+        if is_new:
+            writer.writeheader()
+        writer.writerows(rows)
+
+    print(f"\nAppended {len(rows)} rows to {path}")
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -191,6 +216,8 @@ def main() -> None:
     p.add_argument('--max-files', type=int, default=0, help="0 = all")
     p.add_argument('--max-jets', type=int, default=200000, help="0 = all; split across files")
     p.add_argument('--seed', type=int, default=42)
+    p.add_argument('--out', default='logs/feature_value_check.csv',
+                   help="CSV to append the table to; pass '' to disable")
     args = p.parse_args()
 
     groups, y = load(args.data_dir, args.max_files, args.max_jets)
@@ -199,11 +226,11 @@ def main() -> None:
         print(f"  {k:<4} {v.shape[1]:>3} observables")
 
     ablations = [
-        ('KIN (what the model sees today)', ['KIN']),
-        ('KIN + TRK  (impact parameters)', ['KIN', 'TRK']),
-        ('KIN + CHG  (jet charge)', ['KIN', 'CHG']),
-        ('KIN + PID  (type fractions)', ['KIN', 'PID']),
-        ('ALL', ['KIN', 'TRK', 'CHG', 'PID']),
+        ('KIN', 'KIN (what the model sees today)', ['KIN']),
+        ('KIN+TRK', 'KIN + TRK  (impact parameters)', ['KIN', 'TRK']),
+        ('KIN+CHG', 'KIN + CHG  (jet charge)', ['KIN', 'CHG']),
+        ('KIN+PID', 'KIN + PID  (type fractions)', ['KIN', 'PID']),
+        ('ALL', 'ALL', ['KIN', 'TRK', 'CHG', 'PID']),
     ]
 
     header = f"{'ablation':<34}{'10-class acc':>13}" + "".join(f"{f'AUC {a}/{b}':>16}" for a, b in PAIRS)
@@ -211,8 +238,10 @@ def main() -> None:
     print(header)
     print("=" * len(header))
 
+    stamp = datetime.now().isoformat(timespec='seconds')
+    rows: List[Dict[str, object]] = []
     base_acc, base_auc = None, {}
-    for title, keys in ablations:
+    for key, title, keys in ablations:
         X = np.concatenate([groups[k] for k in keys], axis=1)
         acc, aucs = evaluate(X, y, args.seed)
         if base_acc is None:
@@ -220,15 +249,30 @@ def main() -> None:
             row = f"{title:<34}{acc:>13.4f}"
             row += "".join(f"{aucs.get(f'{a}/{b}', float('nan')):>16.4f}" for a, b in PAIRS)
         else:
-            row = f"{title:<34}{acc:>8.4f}{acc - base_acc:>+5.3f}"
+            row = f"{title:<34}{acc:>7.4f}{acc - base_acc:>+6.3f}"
             for a, b in PAIRS:
                 k = f"{a}/{b}"
-                row += f"{aucs.get(k, float('nan')):>11.4f}{aucs.get(k, 0) - base_auc.get(k, 0):>+5.3f}"
+                row += f"{aucs.get(k, float('nan')):>10.4f}{aucs.get(k, 0) - base_auc.get(k, 0):>+6.3f}"
         print(row)
+
+        record: Dict[str, object] = {
+            'timestamp': stamp, 'data_dir': args.data_dir, 'n_jets': len(y),
+            'seed': args.seed, 'ablation': key,
+            'accuracy': round(acc, 6), 'd_accuracy': round(acc - base_acc, 6),
+        }
+        for a, b in PAIRS:
+            auc = aucs.get(f"{a}/{b}")
+            record[f"auc_{a}_{b}"] = round(auc, 6) if auc is not None else ''
+            record[f"d_auc_{a}_{b}"] = (round(auc - base_auc[f"{a}/{b}"], 6)
+                                        if auc is not None and f"{a}/{b}" in base_auc else '')
+        rows.append(record)
 
     print("=" * len(header))
     print("\nDeltas are against the KIN baseline. A group that moves neither the")
     print("accuracy nor the AUC of the pairs you lose on is not worth the plumbing.")
+
+    if args.out:
+        write_csv(args.out, rows)
 
 
 if __name__ == '__main__':
