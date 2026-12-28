@@ -1,0 +1,98 @@
+# Probabilistic ungated pretraining (PAunG-NLL): self-supervised pretraining of LorentzParT
+# WITHOUT the gate, where the masked particle is predicted as a DISTRIBUTION rather than a point.
+#
+# Why: the four point terms in ConservationLoss (RMSE on pT and E, L1 on eta, 1 - cos on phi) are
+# minimised by the conditional median, so the pretext task cannot represent how widely a feature
+# fluctuates. Fragmentation WIDTH is most of what separates b from c kinematically -- b fragmentation
+# is harder, not centred elsewhere -- so an encoder pretrained on point error is under no pressure to
+# encode the very signal the H->bb / H->cc decision needs. Adding a Gaussian NLL term makes the model
+# emit a log-spread per feature and be scored on the probability it assigns to the truth, which is
+# minimised only when the predicted spread matches the real conditional spread.
+#
+# Differs from configs/pretrain_PAunG_LorentzParT.yaml in exactly two places: `predict_sigma` on the
+# model and the NLL settings on the criterion. Set nll_coef to 0.0 and this run is bit-for-bit the
+# existing ungated pretraining again, which is what makes the comparison an honest ablation.
+#
+# Outputs are kept apart from the point-prediction baseline, in logs/PAunG_NLL/ and plots/PAunG_NLL/.
+model:
+    num_classes: 10
+    embed_dim: 128
+    num_heads: 8
+    num_layers: 8
+    num_cls_layers: 2
+    num_mlp_layers: 0
+    hidden_dim: 256
+    hidden_mv_channels: 8
+    in_s_channels:
+    out_s_channels:
+    hidden_s_channels: 16
+    attention:
+        use_gating: False  # plain ParT attention blocks, no physics-aware gate
+    mlp: {}
+    reinsert_mv_channels:
+    reinsert_s_channels:
+    dropout: 0.1
+    expansion_factor: 4
+    max_num_particles: 128
+    num_particle_features: 4
+    # Emit a log-spread beside the mean, so the head returns 2 * num_particle_features values.
+    # The mean keeps its equivariant path (fc -> EquiLinear -> extract_vector); the spread comes
+    # off the pooled features through a separate zero-initialised scalar head, because a spread is
+    # a magnitude and not a component of a 4-vector. Zero init means training starts at sigma = 1.
+    predict_sigma: True
+    pair_embed_dims: [64, 64, 64]
+    mask: True
+    weights:
+    inference: False
+
+
+train:
+    batch_size: 128  # with ROOT data on several GPUs it must be divisible by 10 * number of GPUs
+    criterion:
+        # All supported loss functions can be found in 'src/loss/loss_registry.py'
+        name: 'conservation_loss'
+        kwargs:
+            loss_coef: [0.25, 0.25, 0.25, 0.25]  # [pT, eta, phi, energy]
+            reduction: 'mean'  # 'mean', 'sum', 'none'
+            # Weight of the likelihood term relative to the four point terms, which together carry
+            # weight 1.0. At 1.0 the two halves of the objective count equally. This is the knob to
+            # turn first if the run misbehaves: lower it if the point losses stop improving, raise
+            # it if log_sigma barely moves.
+            nll_coef: 1.0
+            # Epochs on the point loss alone before the likelihood term starts contributing. Without
+            # this, the mean is bad early and the cheapest way to cut the NLL is to inflate sigma;
+            # the gradient on the mean is then scaled by 1/sigma^2 and training stalls.
+            nll_warmup_epochs: 3
+            # Seitzer et al.'s beta-NLL: reweights each point by sigma.detach() ** (2 * beta), undoing
+            # the 1/sigma^2 scaling so hard points keep teaching the mean. 0.0 gives the exact Gaussian
+            # NLL; 0.5 is the usual compromise and is what keeps mean quality on par with point training.
+            beta_nll: 0.5
+            # Numerical guard rails on the predicted log-spread. If the reported log_sigma settles on
+            # log_sigma_min, the term has collapsed: the model has given up on the mean and is
+            # predicting "no idea" everywhere. Lower nll_coef or lengthen the warmup.
+            log_sigma_min: -6.0
+            log_sigma_max: 3.0
+    optimizer:
+        # All supported optimizers can be found in 'src/optim/optim_registry.py'
+        name: 'adamw'
+        kwargs:
+            lr: 0.0001
+    scheduler:
+        # All supported schedulers can be found in 'src/optim/scheduler_registry.py'
+        name: 'exponential_lr'
+        kwargs:
+            gamma: 0.95
+    # No early stopping: pretraining always runs all num_epochs; the best epoch (lowest val_loss)
+    # is still saved to logs/PAunG_NLL/LorentzParT/best/. Supported callbacks: 'src/utils/callbacks.py'
+    callbacks: []
+    num_epochs: 20
+    start_epoch: 0
+    logging_dir: 'logs/PAunG_NLL'  # checkpoints go to logs/PAunG_NLL/LorentzParT/
+    logging_steps: 1000
+    progress_bar: False
+    save_best: True
+    save_ckpt: True
+    save_fig: True
+    plots_dir: 'plots/PAunG_NLL'  # PNG figures go to plots/PAunG_NLL/LorentzParT/
+    num_workers: 0
+    pin_memory: True
