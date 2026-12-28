@@ -43,7 +43,16 @@ from src.utils.data import compute_norm_stats, load_npz_splits
 from src.utils.viz import plot_run_comparison, MAE_CLASS_NAMES
 
 NORMALIZE = [True, False, False, True]
-CONFUSED_PAIRS = [(1, 2), (6, 7)]  # (H->bb, H->cc) and (Z->qq, W->qq)
+# The two confused blocks fail for OPPOSITE reasons, and only one of them has a mechanism
+# here. b versus c is a difference in fragmentation WIDTH, which is precisely what a point
+# loss cannot represent and what the NLL term was added to capture. Z versus W is a difference
+# in MEAN -- a 10.8 GeV mass gap -- and a point predictor already models means perfectly well.
+#
+# So movement in the flavour block is the hypothesis confirmed; movement in the hadronic EW
+# block is NOT predicted by this change and should not be counted as success. Keeping them
+# apart is what stops the verdict congratulating itself on the wrong classes.
+TARGETED = [1, 2]       # H->bb, H->cc -- the NLL mechanism applies
+MASS_DRIVEN = [6, 7]    # Z->qq, W->qq -- confused, but no mechanism here
 
 
 def parse_args() -> argparse.Namespace:
@@ -171,7 +180,7 @@ def main() -> int:
     for c in classes:
         if counts[c] == 0:
             continue
-        mark = ' *' if any(c in pair for pair in CONFUSED_PAIRS) else '  '
+        mark = ' *' if c in TARGETED else (' ~' if c in MASS_DRIVEN else '  ')
         if not significant[c]:
             verdict = "no change"
         elif delta[c] > 0:
@@ -180,7 +189,8 @@ def main() -> int:
             verdict = "HURT"
         print(f"{mark}{MAE_CLASS_NAMES[c]:<12}{counts[c]:>7}{recall_a[c]:>9.4f}{recall_b[c]:>9.4f}"
               f"{delta[c]:>+9.4f}{delta_err[c]:>8.4f}{pvals[c]:>9.4f}  {verdict}")
-    print("  * = a class the probabilistic pretraining was aimed at")
+    print("  * = targeted: a spread-driven class the NLL term was aimed at")
+    print("  ~ = confused but MASS-driven; this change predicts no effect here")
 
     b_all, c_all, p_all = mcnemar(ok_a, ok_b)
     acc_a, acc_b = ok_a.mean(), ok_b.mean()
@@ -191,10 +201,11 @@ def main() -> int:
     print(f"  McNemar exact p = {p_all:.4g}")
     print("=" * 94)
 
-    targeted = [c for pair in CONFUSED_PAIRS for c in pair]
+    targeted = list(TARGETED)
     moved = [c for c in classes if significant[c] and counts[c] > 0]
     moved_target = [c for c in moved if c in targeted]
-    moved_other = [c for c in moved if c not in targeted]
+    moved_mass = [c for c in moved if c in MASS_DRIVEN]
+    moved_other = [c for c in moved if c not in targeted]  # includes the mass pair
 
     print()
     if not moved:
@@ -213,10 +224,16 @@ def main() -> int:
         print("  Some of that may be seed-to-seed variation rather than the objective; rerun")
         print("  both chains with a second seed before treating the size of it as real.")
     else:
-        print("  VERDICT: SOMETHING MOVED, but not the classes this was aimed at.")
+        print("  VERDICT: SOMETHING MOVED, but NOT the classes this was aimed at.")
         print(f"  Changed: {', '.join(MAE_CLASS_NAMES[c] for c in moved_other)}.")
-        print("  That pattern is more consistent with seed variation than with the hypothesis,")
-        print("  which predicted the flavour block specifically. Treat it as not yet supported.")
+        print("  The flavour block did not move, so the stated mechanism is unsupported.")
+        if moved_mass:
+            print()
+            print("  Note the hadronic EW pair is among them. That block is separated by the")
+            print("  10.8 GeV W/Z mass gap -- a difference in MEAN, which a point predictor")
+            print("  already captures. This change offers no mechanism for it, so treat the")
+            print("  movement as seed variation or a general representation effect, not as")
+            print("  evidence for the probabilistic objective.")
     print()
 
     os.makedirs(args.out_dir, exist_ok=True)
