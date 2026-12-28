@@ -27,6 +27,14 @@ class JetClassDataset(Dataset):
         A dictionary containing the normalization parameters (mean, std) for each feature.
     mask_mode: str, optional
         The masking mode to use. If not specified, no masking is applied.
+    X_jets: np.ndarray, optional
+        Jet-level features of shape (num_jets, 4), i.e. [jet_pt, jet_eta, jet_phi, jet_energy], as
+        `load_npz_splits(..., with_jets=True)` returns them. Default None, which keeps the tuple
+        lengths every existing caller unpacks. When given, one extra tensor is appended to each
+        returned tuple. It is scaled with the same `norm_dict` as the constituents -- pT and energy
+        by the one shared scale, eta/phi by (x-mean)/std -- so jet and constituent 4-vectors stay in
+        the same units; feeding raw GeV jet features next to scaled constituents would otherwise put
+        the two off by the scale factor.
 
     Returns
     -------
@@ -39,6 +47,8 @@ class JetClassDataset(Dataset):
         For classification: a tuple containing the following elements:
         - The particle features tensor of shape (max_num_particles, num_particle_features).
         - The target labels tensor of shape (num_classes,).
+
+        When `X_jets` was given, both tuples end with the jet features tensor of shape (4,).
 
     .. References::
         Huilin Qu, Congqiao Li, and Sitian Qian.
@@ -55,7 +65,8 @@ class JetClassDataset(Dataset):
         y: np.ndarray,
         normalize: List[bool] = [True, False, False, True],  # [pT, eta, phi, energy]
         norm_dict: Dict[str, Tuple[float, float]] = None,
-        mask_mode: str = None
+        mask_mode: str = None,
+        X_jets: np.ndarray = None
     ):
         super().__init__()
         if norm_dict is not None:
@@ -65,6 +76,7 @@ class JetClassDataset(Dataset):
         self.normalize = normalize
         self.norm_dict = norm_dict
         self.mask_mode = mask_mode
+        self.X_jets = X_jets
 
     def __len__(self) -> int:
         return len(self.X_particles)
@@ -92,11 +104,16 @@ class JetClassDataset(Dataset):
                             masked_particles[:, i] = (masked_particles[:, i] - mean) / std
                             masked_targets[:, i] = (masked_targets[:, i] - mean) / std
 
-            return (
+            out = (
                 torch.tensor(masked_particles, dtype=torch.float32),  # (max_num_particles, num_particle_features)
                 torch.tensor(masked_targets.squeeze(0), dtype=torch.float32),  # (num_particle_features,)
                 torch.tensor(mask_idx, dtype=torch.int64)  # (1,)
             )
+
+            if self.X_jets is None:
+                return out
+
+            return out + (self._jet_tensor(idx),)
         else:
             # Copy first: `particles` is a view, so normalizing in place would rescale the
             # stored jets again on every access (i.e. every epoch)
@@ -120,8 +137,28 @@ class JetClassDataset(Dataset):
             tensor = torch.from_numpy(particles).float()  # (max_num_particles, num_particle_features)
             label = torch.from_numpy(self.y[idx]).float()  # (num_classes,)
 
-            return tensor, label
-        
+            if self.X_jets is None:
+                return tensor, label
+
+            return tensor, label, self._jet_tensor(idx)
+
+    def _jet_tensor(self, idx: int) -> Tensor:
+        """Scale one row of `X_jets` exactly as the constituents are scaled, and return it as (4,)."""
+        jets = self.X_jets[idx].astype(np.float32).copy()
+
+        if self.norm_dict is not None:
+            scale = shared_scale(self.norm_dict)
+            for i, feature in enumerate(['pT', 'eta', 'phi', 'energy']):
+                if not self.normalize[i]:
+                    continue
+                mean, std = self.norm_dict[feature]
+                if i == 0 or i == 3:  # pT and energy: ONE shared scale, see shared_scale()
+                    jets[i] = jets[i] / scale
+                else:
+                    jets[i] = (jets[i] - mean) / std
+
+        return torch.from_numpy(jets).float()  # (num_jet_features,)
+
     def _mask_particle(self, particles: np.ndarray, mode: str = 'random') -> Tuple[np.ndarray, np.ndarray, int]:
         valid_idx = np.where(np.any(particles != 0, axis=1))[0]
         
@@ -195,7 +232,9 @@ class LazyJetClassDataset(JetClassDataset):
         mask_mode: str = None,
         cache_size: int = 10
     ):
-        super().__init__(None, None, normalize, norm_dict, mask_mode)
+        # X_jets stays None here: the lazy path reads ROOT files, whose jet features
+        # `_get_file` discards (see read_file's second return value).
+        super().__init__(None, None, normalize, norm_dict, mask_mode, X_jets=None)
         # Sorted absolute file paths; lexicographic groups align with classes
         self.files = sorted(
             os.path.join(data_dir, f) for f in os.listdir(data_dir) if f.endswith('.root')
