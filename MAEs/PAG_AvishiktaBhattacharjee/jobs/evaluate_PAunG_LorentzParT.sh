@@ -16,9 +16,12 @@
 # Evaluate an ungated (PAunG) LorentzParT classifier on the test split. Submit from the project root with
 # the model, or with the id of the job that trained it:
 #     sbatch jobs/evaluate_PAunG_LorentzParT.sh logs/PAunG/LorentzParT/best/<classifier run>.pt
+# For an ungated pretraining (masked) model, also pass its config:
+#     sbatch jobs/evaluate_PAunG_LorentzParT.sh logs/PAunG/LorentzParT/best/<pretrain run>.pt ./configs/pretrain_PAunG_LorentzParT.yaml
 # Plots (PNG) are written to plots/PAunG/LorentzParT/.
 
-BEST_MODEL=${1:?"usage: sbatch jobs/evaluate_PAunG_LorentzParT.sh <best model .pt | training job id>"}
+BEST_MODEL=${1:?"usage: sbatch jobs/evaluate_PAunG_LorentzParT.sh <best model .pt | training job id> [config .yaml]"}
+CONFIG=${2:-./configs/train_PAunG_LorentzParT.yaml}
 NPZ_PATH=/global/homes/t/tapur/jetclass_balanced_1M.npz
 
 cd "$SLURM_SUBMIT_DIR"
@@ -34,6 +37,6 @@ BEST_MODEL=$(best_model "$BEST_MODEL") || exit 1
 echo "Model to evaluate: $BEST_MODEL"
 
 srun --unbuffered --export=ALL python -m scripts.evaluate_LorentzParT \
-    --config-path ./configs/train_PAunG_LorentzParT.yaml \
+    --config-path "$CONFIG" \
     --best-model-path "$BEST_MODEL" \
     --npz-path "$NPZ_PATH"

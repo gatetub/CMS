@@ -9,12 +9,13 @@ A jet is a spray of particles, and a transformer over its constituents has no no
 ![End view of the CMS detector at CERN](assets/pics/cms_detector.jpg)
 *End view of the CMS detector at CERN, the experiment the JetClass simulation is modelled on*
 
-The repository runs three comparable tracks on the same data:
+The repository runs four comparable tracks on the same data:
 
 | Track | Model | Gate | Configs |
 |---|---|---|---|
 | **PAG LorentzParT** | `LorentzParT` (ParT + LGATr `EquiLinear`) | on | `configs/*_PAG_LorentzParT.yaml` |
-| **PAunG LorentzParT** | the same model | off, same pretraining | `configs/train_PAunG_LorentzParT.yaml` |
+| **PAunG head** | the same model | off for the classifier, gated pretraining | `configs/train_PAunG_LorentzParT.yaml` |
+| **PAunG baseline** | the same model | off at both stages | `configs/*_PAunG_LorentzParT.yaml` |
 | **PAG ParT** | `ParticleTransformer` | on | `configs/*_PAG_ParT.yaml` |
 
 Each track is two stages: self-supervised pretraining that masks one particle and reconstructs it with a momentum-conservation loss, then fine-tuning the pretrained encoder for 10-class jet classification.
@@ -110,7 +111,8 @@ train:
 |---|---|
 | `pretrain_PAG_LorentzParT.yaml` | masked pretraining, gate on |
 | `train_PAG_LorentzParT.yaml` | classification, gate on |
-| `train_PAunG_LorentzParT.yaml` | classification, gate off (the comparison run) |
+| `pretrain_PAunG_LorentzParT.yaml` | masked pretraining, gate off (the fully ungated baseline) |
+| `train_PAunG_LorentzParT.yaml` | classification, gate off; fine-tunes from either pretraining |
 | `pretrain_PAG_ParT.yaml`, `train_PAG_ParT.yaml` | the same two stages for `ParticleTransformer` |
 
 A typo inside `attention` raises an error instead of silently disabling the gate.
