@@ -166,6 +166,7 @@ class LorentzParT(DenormalizeMixin, nn.Module):
         mask: Optional[bool] = None,
         weights: Optional[str] = None,
         inference: Optional[bool] = False,
+        predict_sigma: Optional[bool] = None,
         # Mass-gate normalisation
         norm_stats: Optional[Dict[str, Tuple[float, float]]] = None,
         normalize: Optional[List[bool]] = None,
@@ -199,6 +200,7 @@ class LorentzParT(DenormalizeMixin, nn.Module):
             self.mask = mask if mask is not None else config.mask
             self.weights = weights if weights is not None else config.weights
             self.inference = inference if inference is not None else config.inference
+            self.predict_sigma = predict_sigma if predict_sigma is not None else getattr(config, 'predict_sigma', False)
         else:
             self.max_num_particles = max_num_particles if max_num_particles is not None else 128
             self.num_particle_features = num_particle_features if num_particle_features is not None else 4
@@ -223,6 +225,7 @@ class LorentzParT(DenormalizeMixin, nn.Module):
             self.mask = mask if mask is not None else False
             self.weights = weights if weights is not None else None
             self.inference = inference if inference is not None else False
+            self.predict_sigma = predict_sigma if predict_sigma is not None else False
 
         # Initialize the class token
         self.cls_token = nn.Parameter(torch.zeros(1, 1, self.embed_dim), requires_grad=True)
@@ -249,6 +252,22 @@ class LorentzParT(DenormalizeMixin, nn.Module):
             in_s_channels=self.in_s_channels,
             out_s_channels=self.out_s_channels
         )
+
+        # Optional log-spread head for probabilistic masked prediction. Deliberately a plain
+        # scalar head rather than another equivariant/vector output: sigma is a magnitude, not
+        # a component of a 4-vector. Zero-initialised, so training starts at sigma = 1 and the
+        # term neither dominates nor vanishes on the first step.
+        self.fc_log_sigma = None
+        if self.predict_sigma:
+            # Built inside fork_rng so that turning the flag on does not advance the global RNG
+            # stream and silently re-roll every module constructed after this one. nn.Linear draws
+            # from it in reset_parameters(), and those draws are thrown away by the zero init
+            # below -- without the fork, a predict_sigma=True model and a predict_sigma=False model
+            # built from the same seed would differ everywhere, not just here.
+            with torch.random.fork_rng(devices=[]):
+                self.fc_log_sigma = nn.Linear(self.max_num_particles * self.embed_dim, self.num_particle_features)
+            nn.init.zeros_(self.fc_log_sigma.weight)
+            nn.init.zeros_(self.fc_log_sigma.bias)
 
         # For classification
         self.decoder = nn.ModuleList([
@@ -320,11 +339,16 @@ class LorentzParT(DenormalizeMixin, nn.Module):
 
             return output
         else:
-            x = x.view(B, -1)  # (B, N * embed_dim)
-            x = self.fc(x)  # (B, 16)
+            pooled = x.view(B, -1)  # (B, N * embed_dim)
+            x = self.fc(pooled)  # (B, 16)
             x = x.view(B, 1, 1, 16)
             x, _ = self.equilinear(x)  # (B, 1, 1, 16)
             x = x.view(B, 16)
-            x = extract_vector(x)  # (B, F)
+            mu = extract_vector(x)  # (B, F)
 
-            return x
+            if self.fc_log_sigma is None:
+                return mu
+
+            # (B, 2F): the mean, then the log-spread. The mean keeps its equivariant path
+            # through EquiLinear; only the spread comes off the pooled features directly.
+            return torch.cat([mu, self.fc_log_sigma(pooled)], dim=1)

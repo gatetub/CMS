@@ -18,6 +18,9 @@ class BaseModelConfig:
     mask: bool = False
     weights: Optional[str] = None
     inference: bool = False
+    # Masked-autoencoder head: emit a log-spread beside the mean, so the pretext task can be
+    # scored by likelihood instead of by point error. Only read when `mask` is True.
+    predict_sigma: bool = False
 
 
 @dataclass

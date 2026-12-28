@@ -14,6 +14,17 @@ from ..utils.data import JetClassDistributedSampler
 from ..utils.viz import *
 
 
+def _nll_fields(avg_components: List[float]) -> str:
+    """
+    Render the probabilistic terms for a log line, or nothing when the model is a point
+    predictor. log_sigma is the collapse diagnostic: if it drifts to the loss's clamp and
+    stops moving, the NLL term has stopped contributing and the run is a point model again.
+    """
+    if len(avg_components) < 6 or (avg_components[4] == 0.0 and avg_components[5] == 0.0):
+        return ""
+    return f"nll: {avg_components[4]:.4f} | log_sigma: {avg_components[5]:.3f} | "
+
+
 class MaskedModelTrainer(Trainer):
     """
     Trainer for model with one masked particle.
@@ -75,6 +86,8 @@ class MaskedModelTrainer(Trainer):
             'eta_loss': [],
             'phi_loss': [],
             'energy_loss': [],
+            'nll_loss': [],
+            'log_sigma': [],
             'val_loss': []
         }
 
@@ -103,6 +116,11 @@ class MaskedModelTrainer(Trainer):
                 # Make DistributedSampler shuffle with a different seed each epoch
                 if self._is_distributed and isinstance(self.train_loader.batch_sampler, JetClassDistributedSampler):
                     self.train_loader.batch_sampler.set_epoch(epoch)
+
+                # Let a loss with a warmup schedule (e.g. ConservationLoss's NLL term) know
+                # where it is, before any batch of this epoch is scored.
+                if hasattr(self.criterion, 'set_epoch'):
+                    self.criterion.set_epoch(epoch)
 
                 # Callback at the beginning of each epoch
                 for cb in self.callbacks:
@@ -147,6 +165,7 @@ class MaskedModelTrainer(Trainer):
                                 f"eta_loss: {avg_components[1]:.4f} | "
                                 f"phi_loss: {avg_components[2]:.4f} | "
                                 f"energy_loss: {avg_components[3]:.4f} | "
+                                f"{_nll_fields(avg_components)}"
                                 f"total_train_loss: {avg_loss:.4f}"
                             )
 
@@ -216,6 +235,7 @@ class MaskedModelTrainer(Trainer):
                         f"eta_loss: {avg_val_components[1]:.4f} | "
                         f"phi_loss: {avg_val_components[2]:.4f} | "
                         f"energy_loss: {avg_val_components[3]:.4f} | "
+                        f"{_nll_fields(avg_val_components)}"
                         f"total_val_loss: {val_loss:.4f}"
                     )
 
@@ -225,8 +245,20 @@ class MaskedModelTrainer(Trainer):
                 # Get learning rate
                 current_lr = self.optimizer.param_groups[0]['lr']
 
-                # Save best model
-                if self.best_model_path and self.rank == 0 and val_loss < self.best_val_loss:
+                # Save best model.
+                #
+                # A loss with a warmup schedule changes objective part-way through: while the NLL
+                # term is held back the total has fewer terms, so those epochs score lower than
+                # anything that follows and would ALWAYS win on val_loss. The saved "best" model
+                # would then be one from before the probabilistic term ever contributed -- an
+                # encoder that never learned a spread, quietly handed to fine-tuning. Epochs still
+                # in warmup are therefore not eligible.
+                warming_up = hasattr(self.criterion, 'nll_active') and not self.criterion.nll_active
+                if warming_up and self.rank == 0 and epoch == self.start_epoch:
+                    tqdm.write("[best] loss warmup in progress; these epochs are not eligible "
+                               "for the best checkpoint (their objective has fewer terms)")
+
+                if self.best_model_path and self.rank == 0 and not warming_up and val_loss < self.best_val_loss:
                     self.best_val_loss = val_loss
                     to_save = self.model.module if self._is_distributed else self.model
                     torch.save(to_save.state_dict(), self.best_model_path)
@@ -237,6 +269,8 @@ class MaskedModelTrainer(Trainer):
                 self.history['eta_loss'].append(avg_components[1])
                 self.history['phi_loss'].append(avg_components[2])
                 self.history['energy_loss'].append(avg_components[3])
+                self.history['nll_loss'].append(avg_components[4] if len(avg_components) > 4 else 0.0)
+                self.history['log_sigma'].append(avg_components[5] if len(avg_components) > 5 else 0.0)
                 self.history['val_loss'].append(val_loss)
 
                 # Save a checkpoint every epoch
@@ -318,7 +352,8 @@ class MaskedModelTrainer(Trainer):
             count += bsz
 
             local_true.append(y_test.cpu().numpy())
-            local_pred.append(outputs_test.cpu().numpy())
+            # Reconstruction plots compare like with like: keep the mean, drop the spread.
+            local_pred.append(outputs_test[:, :y_test.shape[1]].cpu().numpy())
 
         # Stack per-rank arrays
         y_true_local = np.concatenate(local_true, axis=0) if local_true else np.empty((0,))
@@ -368,7 +403,8 @@ class MaskedModelTrainer(Trainer):
                 f"pT_loss: {avg_test_components[0]:.4f} | "
                 f"eta_loss: {avg_test_components[1]:.4f} | "
                 f"phi_loss: {avg_test_components[2]:.4f} | "
-                f"energy_loss: {avg_test_components[3]:.4f}"
+                f"energy_loss: {avg_test_components[3]:.4f} | "
+                f"{_nll_fields(avg_test_components).rstrip(' |')}"
             )
 
             # Visualization
